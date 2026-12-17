@@ -6,7 +6,7 @@ folder, handed over as MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR (as the kit's
 grade-local does), so main.py itself is unchanged.
 
 Usage: py -3.13 bench/run.py [--repeat N] [--main path] [case.in | dir ...]
-Defaults: the kit's examples and bench/cases.
+Defaults: the kit's examples and bench/cases/real (bench/cases/stress on request).
 """
 import os
 import shutil
@@ -128,7 +128,7 @@ def main():
         else:
             paths.append(a)
     if not paths:
-        paths = [os.path.join(KIT, 'examples', 'input'), os.path.join(HERE, 'cases')]
+        paths = [os.path.join(KIT, 'examples', 'input'), os.path.join(HERE, 'cases', 'real')]
     cases = []
     for p in paths:
         if os.path.isdir(p):
