@@ -105,17 +105,23 @@ def factor_big(n, out):
             stack.append(m // d)
 
 
+PRIMORIAL = 1
+for _p in SMALL:
+    PRIMORIAL *= _p
+
+
 def factorize(n):
     out = []
-    for p in SMALL:
-        if p * p > n:
-            break
-        if n % p == 0:
-            n //= p
-            out.append(p)
-            while n % p == 0:
+    if gcd(n, PRIMORIAL) != 1:
+        for p in SMALL:
+            if p * p > n:
+                break
+            if n % p == 0:
                 n //= p
                 out.append(p)
+                while n % p == 0:
+                    n //= p
+                    out.append(p)
     if n > 1:
         if n < SMALL_LIMIT_SQ:
             out.append(n)
