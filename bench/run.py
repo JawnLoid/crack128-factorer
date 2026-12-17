@@ -8,7 +8,6 @@ grade-local does), so main.py itself is unchanged.
 Usage: py -3.13 bench/run.py [--repeat N] [--main path] [case.in | dir ...]
 Defaults: the kit's examples and bench/cases.
 """
-import ctypes
 import os
 import shutil
 import statistics
@@ -26,15 +25,35 @@ from gen_cases import is_prime_ref  # noqa: E402
 CAP = 0.75
 
 
-def child_cpu(proc):
-    """User+system CPU seconds of a finished child (Windows)."""
-    if os.name != 'nt':
-        return float('nan')
-    ft = [ctypes.c_ulonglong() for _ in range(4)]
-    ok = ctypes.windll.kernel32.GetProcessTimes(int(proc._handle), *[ctypes.byref(x) for x in ft])
-    if not ok:
-        return float('nan')
-    return (ft[2].value + ft[3].value) / 1e7
+# Runs main.py as __main__ inside a timed wrapper: prints the seconds the
+# program's own work took (start-up excluded), wall and CPU.
+WRAP = (
+    "import sys, time, runpy\n"
+    "t0 = time.perf_counter(); c0 = time.process_time()\n"
+    "sys.argv = [sys.argv[1]]\n"
+    "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    "sys.stderr.write('WORK %.6f %.6f\\n' % (time.perf_counter() - t0, time.process_time() - c0))\n"
+)
+
+
+def work_time(main, case_path):
+    """(wall, cpu) seconds main.py spends after start-up, on one case."""
+    tin = tempfile.mkdtemp(prefix='mf-in-')
+    tout = tempfile.mkdtemp(prefix='mf-out-')
+    try:
+        name = os.path.basename(case_path)
+        shutil.copy(case_path, os.path.join(tin, name))
+        env = dict(os.environ, MAKEFUN_INPUT_DIR=tin, MAKEFUN_OUTPUT_DIR=tout)
+        r = subprocess.run([sys.executable, '-P', '-s', '-c', WRAP, main], env=env, cwd=tout,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        for line in r.stderr.splitlines():
+            if line.startswith('WORK '):
+                w, c = line.split()[1:]
+                return float(w), float(c)
+        return float('nan'), float('nan')
+    finally:
+        shutil.rmtree(tin, ignore_errors=True)
+        shutil.rmtree(tout, ignore_errors=True)
 
 
 def run_once(main, case_path):
@@ -49,10 +68,9 @@ def run_once(main, case_path):
                                 stdin=subprocess.DEVNULL)
         proc.wait()
         wall = time.perf_counter() - t0
-        cpu = child_cpu(proc)
         outp = os.path.join(tout, name[:-3] + '.out')
         out = open(outp, encoding='utf-8').read() if os.path.exists(outp) else None
-        return proc.returncode, wall, cpu, out
+        return proc.returncode, wall, out
     finally:
         shutil.rmtree(tin, ignore_errors=True)
         shutil.rmtree(tout, ignore_errors=True)
@@ -121,40 +139,40 @@ def main():
     nulldir = tempfile.mkdtemp(prefix='mf-null-')
     nullpy = os.path.join(nulldir, 'main.py')
     open(nullpy, 'w').write('')
-    nw, nc = [], []
-    for _ in range(max(5, repeat)):
-        _, w, c, _ = run_once(nullpy, cases[0])
-        nw.append(w)
-        nc.append(c)
-    null_w, null_c = statistics.median(nw), statistics.median(nc)
+    nw = [run_once(nullpy, cases[0])[1] for _ in range(max(5, repeat))]
+    null_w = statistics.median(nw)
     shutil.rmtree(nulldir, ignore_errors=True)
-    print('null entry: wall %.1f ms, cpu %.1f ms' % (null_w * 1e3, null_c * 1e3))
-    print('%-14s %8s %8s %8s %8s  %s' % ('case', 'wall', 'maxwall', 'cpu', 'net cpu', 'verdict'))
-    tot = 0.0
+    print('null entry (start-up only): wall %.1f ms' % (null_w * 1e3))
+    print('%-14s %9s %9s %9s %9s  %s' % ('case', 'wall', 'maxwall', 'work', 'work cpu', 'verdict'))
+    tot_w = tot_c = 0.0
     bad = 0
     for case in cases:
-        walls, cpus = [], []
+        walls, works, wcpus = [], [], []
         verdict = 'ok'
         for _ in range(repeat):
-            rc, w, c, out = run_once(mainpy, case)
+            rc, w, out = run_once(mainpy, case)
             walls.append(w)
-            cpus.append(c)
             if rc != 0:
                 verdict = 'exit %d' % rc
             else:
                 err = verify(case, out)
                 if err:
                     verdict = err
+            ww, wc = work_time(mainpy, case)
+            works.append(ww)
+            wcpus.append(wc)
         if max(walls) > CAP:
             verdict += ' OVER CAP'
         if verdict != 'ok':
             bad += 1
-        net = max(0.0, statistics.median(cpus) - null_c)
-        tot += net
-        print('%-14s %7.1fm %7.1fm %7.1fm %7.1fm  %s' % (
+        mw, mc = min(works), statistics.median(wcpus)
+        tot_w += mw
+        tot_c += mc
+        print('%-14s %8.1fm %8.1fm %8.2fm %8.1fm  %s' % (
             os.path.basename(case)[:-3][:14], statistics.median(walls) * 1e3, max(walls) * 1e3,
-            statistics.median(cpus) * 1e3, net * 1e3, verdict))
-    print('total net cpu: %.1f ms over %d cases; %d bad' % (tot * 1e3, len(cases), bad))
+            mw * 1e3, mc * 1e3, verdict))
+    print('total work (best of %d): %.1f ms wall, %.1f ms cpu over %d cases; %d bad' % (
+        repeat, tot_w * 1e3, tot_c * 1e3, len(cases), bad))
     sys.exit(1 if bad else 0)
 
 
