@@ -158,13 +158,14 @@ def factor_into(m, out):
         stack.append(m // d)
 
 
-R_A = 1024       # the per-number rho runs phases up to this length
-BLOCK = 64       # steps between two gcds in the shared walk
+R_SOLO = 16      # phases up to this length run one number at a time
+GROUP = 5        # numbers walked together in the longer phases
+BLOCK = 64       # steps between two gcds
 
 
 def settle(it, d):
-    """Member it = [factors, m] split off d: record d's primes and keep in
-    it[1] what is left to split (1 when nothing is)."""
+    """Member it = [factors, m, y] split off d: record d's primes and keep
+    in it[1] what is left to split (1 when nothing is)."""
     out = it[0]
     m = it[1]
     factor_into(d, out)
@@ -184,24 +185,22 @@ def settle(it, d):
     it[1] = m
 
 
-def shared_rho(items, r):
-    """Split the composites of items ([factors, m, y] lists) in one walk.
+def group_phase(group, r, nxt):
+    """Run the rho phase of length r for every member of group together.
 
-    Every m has no prime factor below 1024 and is not a prime, a square or
-    a cube; y is its rho state (c = 1, seed 2) at the start of the phase of
-    length r, the same phase for all.  The states are joined by the Chinese
-    remainder theorem into one walk modulo the product of the m's, which
-    goes on phase by phase; a member leaves when a gcd shows its factor.
-    """
+    Each member [factors, m, y] holds its walk state (c = 1, seed 2) at
+    the start of this phase, the same phase for all, so the states join by
+    the Chinese remainder theorem into one walk modulo the product of the
+    m's.  Members still unsplit at the end go to nxt with their new state."""
     c = 1
     live = []
     M = 1
     y = 0
-    for it in items:
+    for it in group:
         m = it[1]
         g = gcd(M, m)
         if g != 1:
-            # m shares a prime with an earlier member: that is a factor
+            # m shares a prime with another member: that is a factor
             if g != m:
                 settle(it, g)
             if it[1] > 1:
@@ -210,54 +209,121 @@ def shared_rho(items, r):
         y += M * ((it[2] - y) * pow(M, -1, m) % m)
         M *= m
         live.append(it)
-    q = 1
-    while live:
-        if len(live) == 1:
-            it = live[0]
-            m = it[1]
-            d, y, r = rho(m, c, y % m, r, 1 << 62)
+    if len(live) == 1:
+        it = live[0]
+        m = it[1]
+        d, it[2], _ = rho(m, c, it[2], r, r)
+        if d:
             if d == m:
                 d = full_rho(m)
             settle(it, d)
             if it[1] > 1:
                 factor_into(it[1], it[0])
-            return
-        x = y
-        for _ in range(r):
+        else:
+            nxt.append(it)
+        return
+    q = 1
+    x = y
+    for _ in range(r):
+        y = (y * y + c) % M
+    k = 0
+    while k < r and live:
+        ys = y
+        blk = r - k if r - k < BLOCK else BLOCK
+        for _ in range(blk >> 2):
             y = (y * y + c) % M
-        k = 0
-        while k < r and live:
-            ys = y
-            blk = r - k if r - k < BLOCK else BLOCK
-            for _ in range(blk):
-                y = (y * y + c) % M
-                q = q * (x - y) % M
-            k += blk
-            g = gcd(q, M)
-            if g == 1:
+            z = (y * y + c) % M
+            q = q * (x - y) * (x - z) % M
+            y = (z * z + c) % M
+            z = (y * y + c) % M
+            q = q * (x - y) * (x - z) % M
+            y = z
+        k += blk
+        g = gcd(q, M)
+        if g == 1:
+            continue
+        keep = []
+        for it in live:
+            m = it[1]
+            d = gcd(g, m)
+            if d == 1:
+                keep.append(it)
                 continue
-            keep = []
-            for it in live:
-                m = it[1]
-                d = gcd(g, m)
-                if d == 1:
-                    keep.append(it)
-                    continue
+            if d == m:
+                # every prime of m showed up in this block: replay it
+                d = _backtrack(m, c, x % m, ys % m, blk)
                 if d == m:
-                    # every prime of m showed up in this block: replay it
-                    d = _backtrack(m, c, x % m, ys % m, blk)
-                    if d == m:
-                        d = full_rho(m)
-                settle(it, d)
-                if it[1] > 1:
-                    keep.append(it)
-            live = keep
-            M = 1
-            for it in live:
-                M *= it[1]
-            x %= M
-            y %= M
-            q %= M
+                    d = full_rho(m)
+            settle(it, d)
+            if it[1] > 1:
+                keep.append(it)
+        live = keep
+        M = 1
+        for it in live:
+            M *= it[1]
+        x %= M
+        y %= M
+        q %= M
+    for it in live:
+        it[2] = y % it[1]
+        nxt.append(it)
+
+
+PM1_AT = 4096    # before this rho phase, one Pollard p-1 stage 1 ...
+PM1_B1 = 1 << 12  # ... with this bound, on the numbers still unsplit
+PM1_GROUP = 6
+_pm1_exp = []
+
+
+def pm1_exponent():
+    """The product of the prime powers up to PM1_B1 (made once, on use)."""
+    if not _pm1_exp:
+        e = 1
+        for p in _primes_below(PM1_B1 + 1):
+            pk = p
+            while pk * p <= PM1_B1:
+                pk *= p
+            e *= pk
+        _pm1_exp.append(e)
+    return _pm1_exp[0]
+
+
+def pm1(live):
+    """Pollard p-1 stage 1 on the members of live, a few at a time (one pow
+    modulo their product); returns the members it did not split."""
+    e = pm1_exponent()
+    keep = []
+    for i in range(0, len(live), PM1_GROUP):
+        group = live[i:i + PM1_GROUP]
+        M = 1
+        for it in group:
+            M *= it[1]
+        b = pow(2, e, M) - 1
+        for it in group:
+            m = it[1]
+            d = gcd(b, m)
+            if d == 1 or d == m:
+                keep.append(it)
+                continue
+            settle(it, d)
+            if it[1] > 1:
+                factor_into(it[1], it[0])
+    return keep
+
+
+def walk_all(items):
+    """Split every composite of items ([factors, m, y, r] lists: walk state y
+    at the start of phase r, all at the same r) phase by phase, regrouping
+    the unsplit ones into groups of GROUP before every phase."""
+    live = items
+    r = items[0][3]
+    while live:
+        if r == PM1_AT:
+            live = pm1(live)
+        nxt = []
+        for i in range(0, len(live), GROUP):
+            group_phase(live[i:i + GROUP], r, nxt)
+        live = nxt
         r <<= 1
 
 
@@ -291,16 +357,16 @@ def solve(text):
             continue
         d = easy_split(n)
         if not d:
-            d, y, r = rho(n, 1, 2, 1, R_A)
+            d, y, r = rho(n, 1, 2, 1, R_SOLO)
             if d == n:
                 d = full_rho(n)
             if not d:
-                hard.append([out, n, y])
+                hard.append([out, n, y, r])
                 continue
         factor_into(d, out)
         factor_into(n // d, out)
     if hard:
-        shared_rho(hard, R_A << 1)
+        walk_all(hard)
     res = []
     for n in nums:
         f = known[n]
